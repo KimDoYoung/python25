@@ -2,18 +2,19 @@
     "version": "0.2.0",
     "configurations": [
        {
-            "name": "Python: Current File",
+            "name": "Python: kindscrap main.py",
             "type": "debugpy",
             "request": "launch",
-            "program": "${file}",
+            "program": "${workspaceFolder}/main.py",
+            "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "env": {
                 "Kindscrap_Mode": "fedora",
                 "PYTHONPATH": "${workspaceFolder}"
             },
             "args": [
-                "2026-05-04",
-                "2026-05-04",
+                "2026-12-17",
+                "2026-12-17",
                 "all"
             ]
         }
