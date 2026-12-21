@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 cd /d %~dp0
 
 :: 실행 파일 및 설정
-set EXE_NAME=kindscrap_1.4.exe
+set EXE_NAME=kindscrap_1.6.exe
 set MAX_RETRIES=3
 set RETRY_COUNT=0
 

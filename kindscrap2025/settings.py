@@ -19,7 +19,7 @@ import os
 
 class Settings:
     def __init__(self):
-        self.VERSION = "1.5"
+        self.VERSION = "1.6"
 
         # PROFILE_NAME 환경변수를 읽어옴
         self.PROFILE_NAME = os.getenv("Kindscrap_Mode", "real")

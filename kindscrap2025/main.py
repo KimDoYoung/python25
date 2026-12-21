@@ -2,20 +2,13 @@ import os
 import re
 import sys
 import time
-import random
+import glob
 import sqlite3
 from datetime import datetime, timedelta
 
 import requests
 import paramiko
 from bs4 import BeautifulSoup
-from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, WebDriverException
-from webdriver_manager.chrome import ChromeDriverManager
 
 from logger import BatchLogger
 from settings import config
@@ -38,11 +31,7 @@ LIST_RETRY_WAITS = [
     120,
     300,
 ]  # 목록 요청 실패 시 재시도 전 대기(초). 최초 1회 + 4회 재시도
-PAGE_LOAD_TIMEOUT = 30  # 상세 페이지 driver.get 타임아웃(초)
-DETAIL_WAIT_SEC = 10  # 상세 페이지 h1 대기(초)
-DETAIL_DELAY_RANGE = (0.8, 1.8)  # 상세 요청 사이 랜덤 간격(초)
-CONSECUTIVE_FAIL_LIMIT = 5  # 상세 페이지 연속 실패 허용치
-COOLDOWN_WAITS = [60, 180, 600]  # 연속 실패 시 쉬는 시간(초). 다 쓰고도 실패하면 중단
+PAGE_DELAY_SEC = 2  # 목록 페이지 요청 사이 간격(초)
 BLOCK_COOLDOWN_MIN = (
     30  # 차단 판단 후, 이 시간(분) 동안은 재실행해도 서버에 요청하지 않음
 )
@@ -59,7 +48,6 @@ LIST_HEADERS = {
 }
 
 # 전역 변수
-driver = None
 one_time_log = False
 session = requests.Session()
 
@@ -235,54 +223,48 @@ def insert_to_table(conn, dict_data, content, textonly):
         return False
 
 
-def get_uploader_stkcode(company_info):
+def get_uploader(company_name, chechulin):
     """
-    company_info를 uploader와 stkcode로 분리
-    :param company_info: "유가증권" 또는 "롯데 (002345)"와 같은 문자열
+    상세 페이지 제목에 나오던 제출인을 목록 값으로 만든다.
+    회사명이 있으면 회사명, 없으면(시장 안내 공시) "코스닥시장본부" → "코스닥시장"
     """
-    match = re.match(r"^(.*?)\s*\(([^)]+)\)$", company_info)
-    if match:
-        return match.group(1).strip(), match.group(2)
-    return company_info, None
+    return company_name or re.sub(r"본부$", "", chechulin)
 
 
-# --------------------------------------------------------------------------
-# WebDriver
-# --------------------------------------------------------------------------
-def get_driver():
-    """Selenium WebDriver를 초기화하거나 이미 초기화된 드라이버를 반환"""
-    global driver
-    if driver is None:
-        options = webdriver.ChromeOptions()
-        options.add_argument("--headless")
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument("--disable-gpu")
-        driver = webdriver.Chrome(
-            service=Service(ChromeDriverManager().install()), options=options
+def get_stkcode(tr):
+    """
+    목록 행의 회사 링크 companysummary_open('06716')에서 종목코드를 추출.
+    5자리 코드는 끝에 0(보통주)을 붙여 6자리로 만든다. 없으면 None
+    """
+    for a_tag in tr.find_all("a", onclick=True):
+        match = re.search(
+            r"companysummary_open\(\s*'([0-9A-Za-z]{5,6})'", a_tag["onclick"]
         )
-        # driver.get()이 무한정 멈추지 않도록
-        driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
-    return driver
+        if match:
+            code = match.group(1)
+            return code + "0" if len(code) == 5 else code
+    return None
 
 
-def reset_driver():
-    """브라우저 상태가 꼬였을 수 있으므로 종료 후 다음 호출 때 새로 띄운다"""
-    global driver
-    if driver is not None:
+def load_known_stkcodes():
+    """DATA_FOLDER의 기존 DB들에서 {회사명: 종목코드}를 읽는다 (목록에 코드가 없을 때 보완용)"""
+    known = {}
+    for path in sorted(glob.glob(os.path.join(config.DATA_FOLDER, "kindscrap_*.sqlite3"))):
         try:
-            driver.quit()
-        except Exception:
-            pass
-        driver = None
-
-
-def _page_hint(drv):
-    """실패 시 현재 페이지 상태(제목/URL)를 로그용으로 추출"""
-    try:
-        return f"title='{_snippet(drv.title, 80)}', url={drv.current_url}"
-    except Exception:
-        return "page info unavailable"
+            conn = sqlite3.connect(path)
+            try:
+                known.update(
+                    conn.execute(
+                        "SELECT company_name, stkcode FROM kind_ca "
+                        "WHERE company_name <> '' AND stkcode IS NOT NULL "
+                        "ORDER BY date_time"
+                    ).fetchall()
+                )
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            logger.warning(f"기존 DB에서 종목코드를 읽지 못함: {path}: {e}")
+    return known
 
 
 # --------------------------------------------------------------------------
@@ -302,6 +284,12 @@ def _post_list(data):
             )
             if resp.status_code == 200:
                 return resp
+            if resp.status_code == 429:
+                # IP 이용 제한 상태. 재시도하지 않고 즉시 중단
+                saved = _save_error_body(resp.text, "list_http429")
+                raise KindBlockedError(
+                    f"HTTP 429 (KIND 이용 제한) page={data['pageIndex']}, saved={saved}"
+                )
             saved = _save_error_body(resp.text, f"list_http{resp.status_code}")
             last_err = (
                 f"HTTP {resp.status_code}, body='{_snippet(resp.text)}', saved={saved}"
@@ -411,14 +399,18 @@ def getGoSiList(frDate, toDate, pageIndex):
             logger.warning(f"공시번호(cd)를 찾지 못한 행 건너뜀: key={key}")
             continue
 
+        company_name = tds[2].get_text(strip=True)
+        chechulin = tds[4].get_text(strip=True)
         result_list.append(
             {
                 "key": key,
                 "title": title,
                 "cd": cd,
                 "date_time": tds[1].get_text(strip=True),
-                "company_name": tds[2].get_text(strip=True),
-                "chechulin": tds[4].get_text(strip=True),
+                "company_name": company_name,
+                "chechulin": chechulin,
+                "uploader": get_uploader(company_name, chechulin),
+                "stkcode": get_stkcode(tr),
             }
         )
 
@@ -450,152 +442,67 @@ def getGoSiList(frDate, toDate, pageIndex):
 
 
 # --------------------------------------------------------------------------
-# 상세 조회
-# --------------------------------------------------------------------------
-def fetch_detail(conn, dict_data):
-    """
-    상세 페이지에서 제출인/종목코드를 읽어 DB에 넣는다.
-    :return: 성공 True, 실패 False
-    """
-    key = dict_data["key"]
-    cd = dict_data["cd"]
-    drv = get_driver()
-    url = f"https://kind.krx.co.kr/common/disclsviewer.do?method=search&acptno={cd}&docno=&viewerhost=&viewerport="
-
-    try:
-        drv.get(url)
-        h1_element = WebDriverWait(drv, DETAIL_WAIT_SEC).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "h1.ttl.type-99.fleft"))
-        )
-        uploader, stkcode = get_uploader_stkcode(h1_element.text)
-        dict_data["uploader"] = uploader
-        dict_data["stkcode"] = stkcode
-
-        if is_exists_in_table(conn, cd):
-            return True
-        return insert_to_table(conn, dict_data, None, None)
-
-    except TimeoutException:
-        logger.error(
-            f"FAIL-{key}-{cd}: 상세 페이지가 시간 안에 로드되지 않음 ({_page_hint(drv)})"
-        )
-        return False
-    except WebDriverException as e:
-        logger.error(f"FAIL-{key}-{cd}: WebDriver 오류 - {type(e).__name__}: {e.msg}")
-        reset_driver()  # 브라우저가 죽었거나 꼬였을 수 있음
-        return False
-    except Exception:
-        logger.exception(f"FAIL-{key}-{cd}: 상세 처리 중 예상치 못한 오류")
-        return False
-
-
-class DetailFetcher:
-    """
-    상세 조회 + 연속 실패 관리
-    - 연속 CONSECUTIVE_FAIL_LIMIT건 실패하면 COOLDOWN_WAITS만큼 쉬고 브라우저를 새로 띄운다
-    - 쉬고 난 뒤 첫 건이 또 실패하면 바로 다음(더 긴) 휴식으로 넘어간다
-    - 휴식을 모두 써도 회복이 안 되면 KindBlockedError로 중단
-    - 실패한 건은 모아뒀다가 마지막에 한 번 더 시도
-    """
-
-    def __init__(self, conn):
-        self.conn = conn
-        self.consecutive_fail = 0
-        self.cooldown_round = 0
-        self.failed = []
-        self.inserted = 0
-
-    def process(self, item):
-        if is_exists_in_table(self.conn, item["cd"]):
-            return
-
-        time.sleep(random.uniform(*DETAIL_DELAY_RANGE))
-
-        if fetch_detail(self.conn, item):
-            self.inserted += 1
-            self.consecutive_fail = 0
-            self.cooldown_round = 0
-            return
-
-        self.failed.append(item)
-        self.consecutive_fail += 1
-        if self.consecutive_fail < CONSECUTIVE_FAIL_LIMIT:
-            return
-
-        if self.cooldown_round >= len(COOLDOWN_WAITS):
-            raise KindBlockedError(
-                f"상세 페이지 연속 실패가 휴식({sum(COOLDOWN_WAITS)}초) 후에도 계속됨"
-            )
-
-        wait = COOLDOWN_WAITS[self.cooldown_round]
-        logger.warning(
-            f"상세 페이지 {self.consecutive_fail}건 연속 실패 → 브라우저 재시작 후 {wait}초 휴식 "
-            f"({self.cooldown_round + 1}/{len(COOLDOWN_WAITS)})"
-        )
-        reset_driver()
-        time.sleep(wait)
-        self.cooldown_round += 1
-        # 휴식 후 첫 건이 또 실패하면 바로 다음 휴식 단계로
-        self.consecutive_fail = CONSECUTIVE_FAIL_LIMIT - 1
-
-    def retry_failed(self):
-        if not self.failed:
-            return
-        items = self.failed
-        self.failed = []
-        logger.info(f"실패했던 {len(items)}건 재시도")
-        self.consecutive_fail = 0
-        for item in items:
-            self.process(item)
-
-
-# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
+def save_items(conn, items, known_stkcodes):
+    """
+    목록 항목을 DB에 저장한다. 이미 있는 공시는 건너뛴다.
+    :return: (신규 저장 건수, 저장 실패한 항목 리스트)
+    """
+    inserted, failed = 0, []
+    for item in items:
+        if is_exists_in_table(conn, item["cd"]):
+            continue
+        if not item["stkcode"] and item["company_name"]:
+            item["stkcode"] = known_stkcodes.get(item["company_name"])
+            if not item["stkcode"]:
+                logger.warning(
+                    f"종목코드 없음: {item['cd']}, {item['company_name']}, {item['title']}"
+                )
+        if insert_to_table(conn, item, None, None):
+            inserted += 1
+        else:
+            failed.append(item)
+    return inserted, failed
+
+
 def main(frdate, todate, page_index, fresh=False):
     """
-    :return: (db_name, 끝내 실패한 항목 리스트)
+    :return: (db_name, 저장 실패한 항목 리스트)
     """
+    known_stkcodes = load_known_stkcodes()
     db_name = create_sqlite_db(frdate, todate, fresh)
     conn = sqlite3.connect(db_name)
-    fetcher = DetailFetcher(conn)
+    inserted, failed = 0, []
 
     try:
         before = count_rows(conn)
         if before:
             logger.info(f"기존 DB에 {before}건 있음 → 이 건들은 건너뜀")
 
-        if page_index == "all":
-            page = 1
-            while True:
-                data = getGoSiList(frdate, todate, page)
-                if not data["list"]:
-                    break
-                for item in data["list"]:
-                    fetcher.process(item)
-                page += 1
-                if page > data["total_page_count"]:
-                    break
-        else:
-            data = getGoSiList(frdate, todate, int(page_index))
-            for item in data["list"]:
-                fetcher.process(item)
+        page = 1 if page_index == "all" else int(page_index)
+        while True:
+            data = getGoSiList(frdate, todate, page)
+            n, bad = save_items(conn, data["list"], known_stkcodes)
+            inserted += n
+            failed += bad
+            if page_index != "all" or not data["list"]:
+                break
+            page += 1
+            if page > data["total_page_count"]:
+                break
+            time.sleep(PAGE_DELAY_SEC)
 
-        fetcher.retry_failed()
-
-        total = count_rows(conn)
         logger.info(
-            f"수집 요약: 이번 실행 신규 {fetcher.inserted}건, DB 총 {total}건, 실패 {len(fetcher.failed)}건"
+            f"수집 요약: 이번 실행 신규 {inserted}건, DB 총 {count_rows(conn)}건, 실패 {len(failed)}건"
         )
-        if fetcher.failed:
-            logger.warning(
-                "끝내 실패한 공시번호: " + ", ".join(i["cd"] for i in fetcher.failed)
-            )
+        if failed:
+            logger.warning("저장 실패한 공시번호: " + ", ".join(i["cd"] for i in failed))
     finally:
         conn.close()
         logger.info("Closing DB connection")
 
-    return db_name, fetcher.failed
+    return db_name, failed
 
 
 if __name__ == "__main__":
@@ -623,6 +530,7 @@ if __name__ == "__main__":
             logger.warning(
                 f"KIND 차단 대기 중 → {blocked_until:%H:%M:%S}까지 실행 건너뜀"
             )
+            print(f"KIND 차단 대기 중: {blocked_until:%H:%M:%S} 이후 다시 실행하세요.")
             exit_code = EXIT_BLOCKED
         else:
             db_name, failed = main(frdate, todate, page_index, fresh)
@@ -638,14 +546,12 @@ if __name__ == "__main__":
             f"❌ KIND 서버 응답 이상으로 중단: {e} → {until:%H:%M:%S}까지 재실행 시 요청하지 않음. "
             f"수집한 데이터는 DB에 남아 있어 다음 실행 때 이어서 진행"
         )
+        print(f"KIND 서버 응답 이상으로 중단: {until:%H:%M:%S} 이후 다시 실행하세요.")
         exit_code = EXIT_BLOCKED
     except Exception:
         logger.exception("❌ Error")
         exit_code = EXIT_ERROR
     finally:
-        if driver:
-            reset_driver()
-            logger.info("Closing WebDriver")
         logger.info("--------------------------------------------------")
         logger.info("Kind Scrap End")
         logger.info("--------------------------------------------------")
